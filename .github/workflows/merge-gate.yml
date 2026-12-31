@@ -11,10 +11,56 @@
 #     named qa from the QA App passed: every run of each on the commit is
 #     finished (runs in progress for more than 3 hours and runs closed as
 #     cancelled are skipped) and the one that finished last succeeded
+#   - exception: a documents-only PR (docsOnly below) needs no qa check. If a
+#     qa run exists on the commit anyway, it counts as usual
 #   - every other check run and commit status passed, was neutral or skipped
+#   - at least one workflow run from a pull_request event exists on the
+#     commit, and the newest run of each such workflow completed as success,
+#     neutral or skipped. GitHub sometimes starts no run at all (web-platform
+#     PR 214, 2026-12-02), and an empty check list must not read as green.
+#     Opt out, or name required checks, in .github/merge-gate.json on the
+#     default branch. Decision: web-platform docs/decisions/0001.
+#   - no workflow run of any event on the commit is unfinished (newest run
+#     per workflow and event), so a guard queued before its jobs exist is
+#     waited for. A newest run that was cancelled waits while any later run
+#     of its workflow, on any SHA, is unfinished, since the run that replaced
+#     it may belong to another PR. Every status named in requiredStatuses in
+#     .github/merge-gate.json is success: a guard run that never ran sets no
+#     status, and no status reads as green (CYB-3277).
+#   - it does not touch the gate or guard files (isGateFile below). Those are
+#     Casey's in every repo, so such a PR never merges here
+#
+# Epic branches, only where vars.EPIC_BRANCHES is 'true' (install-gate.sh with
+# EPIC_BRANCHES=1, which also installs epic-branch.yml). Features of an epic
+# merge into a branch epic/<slug> on CI alone, and the epic merges into the
+# default branch through one PR that needs code-review and qa as above, so
+# review and QA run once per epic instead of once per feature:
+#   - a builder PR whose base is epic/<slug> merges when every check run and
+#     commit status passed and at least one GitHub Actions check succeeded;
+#     no code-review or qa check is needed or waited for, except that a
+#     feature touching .github/ needs its own code-review first, because a
+#     workflow on an epic branch can already run with the repo's secrets
+#   - a feature PR that brings the default branch into the epic (how an epic
+#     sync conflict is resolved) merges with a merge commit, not squashed,
+#     so the default branch stays a parent of the epic and the epic PR
+#     stops conflicting (mission-control PR 100, CYB-6606)
+#   - the epic PR (head epic/<slug> in this repo, base the default branch) is
+#     opened by the Merger App through epic-branch.yml, so it is accepted
+#     from vars.MERGER_APP_SLUG's bot as well as from the builder
+#   - CI completions start the gate too, because feature PRs get no review
+#     or qa check that would. That takes the workflow_run trigger: CI's own
+#     check runs come from GITHUB_TOKEN, whose events never start a workflow,
+#     so check_run never fires for them (mission-control PR 5, 2026-12-24,
+#     sat green for two hours). The CI workflow must be named ci, CI or
+#     PR checks, and must run for PRs into epic/** as well. A separate e2e
+#     workflow must be named e2e or E2E, so its completion starts the gate
+#     too: otherwise a PR whose e2e finishes after ci waits for the sweep
+#     (mission-control PRs 88 and 89, CYB-6544, 2026-12-26).
 #
 # Triggers: the completion of a code-review or qa check, a manual run for one
-# PR, and an hourly sweep over every open builder PR. The sweep exists
+# PR, the completion of a ci workflow run (epic repos only), and an hourly
+# sweep over every open builder PR. GitHub runs that schedule best effort:
+# 3 to 9 hours apart in practice, so it is a backstop only. The sweep exists
 # because GitHub sometimes never starts a run for a check_run event (seen on
 # cyberdyne-sandbox PR 2, 2026-11-06: the code-review completion started no
 # run). Without it a PR whose last check event is dropped stays open forever.
@@ -37,10 +83,15 @@
 #   secrets.MERGER_APP_PRIVATE_KEY
 #   vars.MERGER_APP_ID, vars.REVIEWER_APP_SLUG, vars.QA_APP_SLUG,
 #   vars.BUILDER_LOGIN
+# Optional: .github/merge-gate.json on the default branch (ci, requiredChecks,
+# requiredStatuses; web-platform docs/decisions/0001, section 3).
 name: merge-gate
 
 on:
   check_run:
+    types: [completed]
+  workflow_run:
+    workflows: [ci, CI, PR checks, e2e, E2E]
     types: [completed]
   schedule:
     - cron: '23 * * * *'  # hourly sweep
@@ -55,7 +106,7 @@ permissions:
   actions: read  # list workflow runs, to skip superseded CI runs
 
 concurrency:
-  group: merge-gate-${{ github.event.check_run.head_sha || inputs.pr || 'sweep' }}
+  group: merge-gate-${{ github.event.check_run.head_sha || github.event.workflow_run.head_sha || inputs.pr || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
@@ -63,22 +114,27 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'schedule' ||
+      (vars.EPIC_BRANCHES == 'true' && github.event_name == 'workflow_run') ||
       github.event.check_run.name == 'code-review' ||
-      github.event.check_run.name == 'qa'
+      github.event.check_run.name == 'qa' ||
+      (vars.EPIC_BRANCHES == 'true' && github.event.check_run.app.slug == 'github-actions' &&
+       github.event.check_run.name != 'gate' && github.event.check_run.name != 'epic')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - id: merger
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ vars.MERGER_APP_ID }}
           private-key: ${{ secrets.MERGER_APP_PRIVATE_KEY }}
 
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v9
         env:
           REVIEWER_APP_SLUG: ${{ vars.REVIEWER_APP_SLUG }}
           QA_APP_SLUG: ${{ vars.QA_APP_SLUG }}
           BUILDER_LOGIN: ${{ vars.BUILDER_LOGIN }}
+          EPIC_BRANCHES: ${{ vars.EPIC_BRANCHES }}
+          MERGER_APP_SLUG: ${{ vars.MERGER_APP_SLUG }}
           PR_INPUT: ${{ inputs.pr }}
           ACTIONS_TOKEN: ${{ github.token }}
         with:
@@ -90,14 +146,59 @@ jobs:
               if (!env[k]) { core.setFailed(`Variable ${k} is not set.`); return; }
             }
             const required = { 'code-review': env.REVIEWER_APP_SLUG, qa: env.QA_APP_SLUG };
+            // Documents only: inert file types under docs/, or Markdown outside any
+            // folder that holds code, tests, shipped content or tool config. Agent
+            // instruction files (CLAUDE.md and the like) always count as code. Keep
+            // in step with github/docs-only in kerr-home-lab, which the agents run.
+            const isDoc = p => !/(^|\/)(CLAUDE|AGENTS|GEMINI)\.md$/i.test(p) && (p.startsWith('docs/')
+              ? /\.(md|html|css|svg|png|jpe?g|gif|webp|pdf|txt)$/i.test(p)
+              : /\.md$/i.test(p) && !/(^|\/)(src|apps?|packages|public|content|static|assets|tests?|e2e|__tests__|fixtures|\.[^/]+)\//.test(p));
+            // GitHub lists at most 3000 files, so a list that long proves nothing.
+            const docsOnly = files => files.length > 0 && files.length < 3000 &&
+              files.every(f => isDoc(f.filename) && (!f.previous_filename || isDoc(f.previous_filename)));
+            // The gate and guard files, in every repo, with owner-guard or without.
+            // Only Casey changes them (the installers in kerr-home-lab), so a PR
+            // that touches one never merges, whatever its checks say.
+            const isGateFile = p => /^\.github\/(workflows\/(merge-gate|epic-branch|owner-guard|owner-review)\.ya?ml|scripts\/owner-guard[^/]*|(owner-guard|merge-gate)\.json)$/i.test(p || '');
             // The job's own token (actions: read) lists workflow runs; the Merger
-            // App's token may not have that permission. github-script v7 has no
-            // getOctokit; the client's own class takes another token.
+            // App's token may not have that permission. The client's own class
+            // takes another token (the tests mock it; v9's getOctokit would too).
             const actions = new github.constructor({ auth: env.ACTIONS_TOKEN });
 
+            const epics = env.EPIC_BRANCHES === 'true';
+            if (epics && !env.MERGER_APP_SLUG) { core.setFailed('Variable MERGER_APP_SLUG is not set.'); return; }
+            const isEpicRef = ref => /^epic\/[a-z0-9][a-z0-9-]{0,40}$/.test(ref);
             const info = (await github.rest.repos.get({ owner, repo })).data;
+            // The epic PR: opened by the Merger App from an epic branch of this
+            // repo into the default branch (epic-branch.yml, "epic: finish").
+            const isEpicPr = p => epics && p.user.login === `${env.MERGER_APP_SLUG}[bot]` &&
+              isEpicRef(p.head.ref) && p.head.repo && p.head.repo.full_name === `${owner}/${repo}` &&
+              p.base.ref === info.default_branch;
             const ok = new Set(['success', 'neutral', 'skipped']);
             const method = info.allow_squash_merge ? 'squash' : info.allow_merge_commit ? 'merge' : 'rebase';
+            // Per-repo settings, read from the default branch so a PR cannot loosen the
+            // rule that judges it. Missing file: CI required, no named checks.
+            let cfg = {};
+            try {
+              const f = (await actions.rest.repos.getContent({ owner, repo, path: '.github/merge-gate.json', ref: info.default_branch })).data;
+              cfg = JSON.parse(Buffer.from(f.content, 'base64').toString('utf8'));
+            } catch (e) {
+              if (e.status !== 404) { core.setFailed(`.github/merge-gate.json: ${e.message}`); return; }
+            }
+            // Shape first, so null or an array fails here with the file named, and a
+            // mistyped key (requiredCheck) cannot silently fall back to the defaults.
+            if (cfg === null || typeof cfg !== 'object' || Array.isArray(cfg) || Object.keys(cfg).some(k => !['ci', 'requiredChecks', 'requiredStatuses'].includes(k))) {
+              core.setFailed('.github/merge-gate.json: must be a JSON object whose only keys are ci, requiredChecks and requiredStatuses.');
+              return;
+            }
+            const ciMode = cfg.ci === undefined ? 'required' : cfg.ci;
+            const requiredChecks = cfg.requiredChecks === undefined ? [] : cfg.requiredChecks;
+            const requiredStatuses = cfg.requiredStatuses === undefined ? [] : cfg.requiredStatuses;
+            const names = a => Array.isArray(a) && a.every(n => typeof n === 'string');
+            if (!['required', 'none'].includes(ciMode) || !names(requiredChecks) || !names(requiredStatuses)) {
+              core.setFailed('.github/merge-gate.json: ci must be "required" or "none", requiredChecks an array of check names, requiredStatuses an array of status contexts.');
+              return;
+            }
 
             let candidates;
             if (env.PR_INPUT) {
@@ -105,11 +206,13 @@ jobs:
             } else {
               const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
               if (context.eventName === 'schedule') {
-                candidates = open.filter(p => p.user.login === env.BUILDER_LOGIN);
+                candidates = open.filter(p => p.user.login === env.BUILDER_LOGIN || isEpicPr(p));
                 core.info(`Sweep: ${candidates.length} open builder PR(s).`);
               } else {
-                // check_run.pull_requests is empty for fork PRs, so match by head SHA.
-                const head = context.payload.check_run.head_sha;
+                // pull_requests is empty for fork PRs, so match by head SHA.
+                const head = context.eventName === 'workflow_run'
+                  ? context.payload.workflow_run.head_sha
+                  : context.payload.check_run.head_sha;
                 candidates = open.filter(p => p.head.sha === head);
                 if (!candidates.length) core.info('No open PR for this commit.');
               }
@@ -120,9 +223,13 @@ jobs:
               const tag = `#${pr.number}`;
               if (pr.state !== 'open') { core.info(`${tag}: not open.`); continue; }
               const sha = pr.head.sha;
-              if (pr.base.ref !== info.default_branch) { core.info(`${tag}: base ${pr.base.ref} is not the default branch.`); continue; }
+              // A feature PR into an epic branch: CI decides, review and QA come
+              // once, on the epic PR.
+              const feature = epics && isEpicRef(pr.base.ref);
+              if (pr.base.ref !== info.default_branch && !feature) { core.info(`${tag}: base ${pr.base.ref} is not the default branch.`); continue; }
               if (pr.draft) { core.info(`${tag}: draft PR.`); continue; }
-              if (pr.user.login !== env.BUILDER_LOGIN) { core.info(`${tag}: opened by ${pr.user.login}, not the builder account. Left alone.`); continue; }
+              if (pr.user.login !== env.BUILDER_LOGIN && !isEpicPr(pr)) { core.info(`${tag}: opened by ${pr.user.login}, not the builder account. Left alone.`); continue; }
+              if (feature && pr.head.repo && pr.head.repo.full_name === `${owner}/${repo}`) { core.info(`${tag}: a feature PR must come from the builder's fork.`); continue; }
 
               const all = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'latest', per_page: 100 });
               // filter: 'latest' works per check suite, and every run of a workflow
@@ -151,8 +258,39 @@ jobs:
               // verdict and is skipped the same way.
               const history = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, filter: 'all', per_page: 100 });
               const abandonAfter = 3 * 3600 * 1000;
+              const listed = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pr.number, per_page: 100 });
+              // GitHub's PR file list can lag behind a base branch that moved
+              // (mission-control PR 274, 2026-12-29: the epic took a squashed
+              // sibling and the list still showed 339 files against the old epic
+              // tip, one under .github/, so the gate waited for a review the
+              // reviewer rightly skipped). What merges is the head against the
+              // base branch as it is now, so that compare decides; past 300 files
+              // the compare may be cut, and the PR's own list is used instead.
+              let files = listed;
+              try {
+                const now = (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${pr.base.ref}...${sha}` })).data.files || [];
+                if (now.length > 0 && now.length < 300) files = now;
+              } catch (e) { core.info(`${tag}: could not compare with ${pr.base.ref} (${e.message}); using the PR's file list.`); }
+              if (!files.length || files.length >= 3000) { core.info(`${tag}: GitHub lists ${files.length} files, too few or too many to judge.`); continue; }
+              const paths = files.flatMap(f => [f.filename, f.previous_filename]).filter(Boolean);
+              // Gate files are refused if either list shows one.
+              const own = [...paths, ...listed.flatMap(f => [f.filename, f.previous_filename])].find(isGateFile);
+              if (own) { core.info(`${tag}: changes ${own}. Only Casey changes the gate and guard files. Left alone.`); continue; }
+              const docs = docsOnly(files);
+              // A feature that changes a workflow or anything else under .github/ is
+              // reviewed on its own PR: from the epic branch, which is a branch of
+              // this repo, a workflow could already run with the repo's secrets.
+              const needed = !feature ? required
+                : paths.some(p => p.startsWith('.github/')) ? { 'code-review': required['code-review'] } : {};
               let notPassed;
-              for (const [name, slug] of Object.entries(required)) {
+              if (feature || isEpicPr(pr)) {
+                // Nothing else proves the PR was built and tested, so a feature or
+                // epic PR with no successful Actions check never merges.
+                if (!runs.some(r => r.app && r.app.slug === 'github-actions' && r.status === 'completed' && r.conclusion === 'success')) {
+                  notPassed = 'no GitHub Actions check has succeeded';
+                }
+              }
+              for (const [name, slug] of Object.entries(needed)) {
                 const mine = history.filter(r => r.name === name && r.app && r.app.slug === slug);
                 const open = mine.filter(r => r.status !== 'completed');
                 const live = open.filter(r => Date.now() - Date.parse(r.started_at || r.created_at) < abandonAfter);
@@ -160,6 +298,7 @@ jobs:
                 const done = mine.filter(r => r.status === 'completed' && r.conclusion !== 'cancelled');
                 const last = done.reduce((a, b) => !a || Date.parse(b.completed_at) > Date.parse(a.completed_at) ||
                   (b.completed_at === a.completed_at && b.id > a.id) ? b : a, null);
+                if (name === 'qa' && docs && !live.length && !last) { core.info(`${tag}: documents only, no qa check needed.`); continue; }
                 if (live.length) notPassed = `${live.length} ${name} run(s) from ${slug} still ${live.map(r => r.status).join(', ')}`;
                 else if (!last) notPassed = `${name} from ${slug} has not finished`;
                 else if (last.conclusion !== 'success') notPassed = `the last ${name} run from ${slug} ended ${last.conclusion}`;
@@ -171,12 +310,68 @@ jobs:
               const failed = other.filter(r => r.status === 'completed' && !ok.has(r.conclusion));
               if (pending.length) { core.info(`${tag}: waiting on ${pending.map(r => r.name).join(', ')}.`); continue; }
               if (failed.length) { core.info(`${tag}: failed ${failed.map(r => r.name).join(', ')}.`); continue; }
-              const status = (await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha })).data;
+              // Any unfinished workflow run on this commit, of any event, means wait: a
+              // guard (pull_request_target) queued before GitHub creates its jobs has no
+              // check run and no status yet (CYB-3272, CYB-3277). The gate's own runs carry
+              // the default branch's SHA; skipping its name keeps it from waiting on itself
+              // should that ever change.
+              const unfinished = [...newest.values()].filter(w => w.status !== 'completed' && w.name !== context.workflow);
+              if (unfinished.length) { core.info(`${tag}: waiting on workflow run(s) ${unfinished.map(w => `${w.name} (${w.event}, ${w.status})`).join(', ')}.`); continue; }
+              // A guard run cancelled while pending by its own concurrency group judged
+              // nothing, and the run that replaced it may sit on another PR's SHA. Wait
+              // while any later run of that workflow, on any SHA, is unfinished (CYB-3278).
+              const replacing = [];
+              for (const w of [...newest.values()].filter(w => w.conclusion === 'cancelled' && w.name !== context.workflow)) {
+                const later = (await actions.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: w.workflow_id, per_page: 20 })).data.workflow_runs;
+                if (later.some(r => r.id > w.id && r.status !== 'completed')) replacing.push(w.name);
+              }
+              if (replacing.length) { core.info(`${tag}: cancelled run(s) of ${replacing.join(', ')}; waiting on the later run(s) of the same workflow.`); continue; }
+              if (ciMode === 'required') {
+                // The newest pull_request run of each workflow on this commit. No run at
+                // all means GitHub never started CI (PR 214, 2026-12-02): wait, never merge.
+                const prRuns = [...newest.values()].filter(w => w.event === 'pull_request');
+                if (!prRuns.length) {
+                  core.info(`${tag}: no pull_request CI run on ${sha}.`);
+                  const marker = `merge-gate: no CI run on ${sha}`;
+                  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 });
+                  if (!comments.some(c => c.body && c.body.startsWith(marker))) {
+                    await github.rest.issues.createComment({ owner, repo, issue_number: pr.number,
+                      body: `${marker}. code-review and qa passed, but GitHub started no pull_request workflow run for this commit, so the gate will not merge it. Close and reopen this PR to start CI on the same commit (review and QA stay valid); the gate merges on its next pass once CI passes.` });
+                  }
+                  continue;
+                }
+                // Every pull_request run is completed here: the unfinished check above waited on the rest.
+                const bad = prRuns.filter(w => !ok.has(w.conclusion));
+                if (bad.length) { core.info(`${tag}: CI run(s) ${bad.map(w => `${w.name} ${w.conclusion}`).join(', ')}.`); continue; }
+              }
+              const missing = requiredChecks.filter(n => !runs.some(r => r.name === n && r.status === 'completed' && ok.has(r.conclusion)));
+              if (missing.length) { core.info(`${tag}: required check(s) ${missing.join(', ')} missing or not passed.`); continue; }
+              const status = (await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha, per_page: 100 })).data;
               if (status.total_count > 0 && status.state !== 'success') { core.info(`${tag}: commit status is ${status.state}.`); continue; }
+              // A guard that never ran sets no status, and no status passes the line above.
+              const absent = requiredStatuses.filter(n => !status.statuses.some(s => s.context === n && s.state === 'success'));
+              if (absent.length) { core.info(`${tag}: required status(es) ${absent.join(', ')} not set on ${sha}.`); continue; }
+
+              // A feature PR that brings the default branch into the epic (how an
+              // agent resolves an epic sync conflict) merges with a merge commit.
+              // Squashed, it would record no default-branch parent, so the epic PR
+              // would conflict with the default branch forever although the epic's
+              // tree already resolves it (mission-control PR 100, CYB-6606,
+              // 2026-12-26). It brings the default branch in when its merge base
+              // with the default branch differs from the epic's.
+              let how = method;
+              if (feature && method !== 'merge') {
+                const mergeBase = async ref => (await github.rest.repos.compareCommitsWithBasehead({ owner, repo,
+                  basehead: `${info.default_branch}...${ref}`, per_page: 1 })).data.merge_base_commit.sha;
+                if (await mergeBase(sha) !== await mergeBase(pr.base.ref)) {
+                  if (info.allow_merge_commit) { how = 'merge'; core.info(`${tag}: brings ${info.default_branch} into ${pr.base.ref}, so it merges with a merge commit.`); }
+                  else core.info(`${tag}: brings ${info.default_branch} into ${pr.base.ref}, but merge commits are off in this repo, so it is squashed and the epic PR may still conflict.`);
+                }
+              }
 
               try {
-                await github.rest.pulls.merge({ owner, repo, pull_number: pr.number, sha, merge_method: method });
-                core.info(`Merged ${tag} at ${sha} by ${method}.`);
+                await github.rest.pulls.merge({ owner, repo, pull_number: pr.number, sha, merge_method: how });
+                core.info(`Merged ${tag} at ${sha} by ${how}.`);
               } catch (e) {
                 // A check_run run and the sweep can race for the same PR.
                 const now = (await github.rest.pulls.get({ owner, repo, pull_number: pr.number })).data;
